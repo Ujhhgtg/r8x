@@ -10,6 +10,28 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 const SERVICES_PREFIX: &str = "META-INF/services/";
 
+fn is_service_entry(norm: &str) -> bool {
+    norm.strip_prefix(SERVICES_PREFIX)
+        .is_some_and(|svc_dot| !svc_dot.is_empty() && !svc_dot.contains('/'))
+}
+
+fn is_kotlin_module_entry(norm: &str) -> bool {
+    norm.starts_with("META-INF/") && norm.ends_with(".kotlin_module")
+}
+
+fn is_program_fallback_resource_entry(norm: &str) -> bool {
+    let is_skipped_meta = norm.eq_ignore_ascii_case("META-INF/MANIFEST.MF")
+        || norm.starts_with("META-INF/proguard/")
+        || norm.starts_with("META-INF/com.android.tools/")
+        || norm.starts_with("META-INF/versions/")
+        || (norm.starts_with("META-INF/")
+            && (norm.ends_with(".SF")
+                || norm.ends_with(".RSA")
+                || norm.ends_with(".DSA")
+                || norm.ends_with(".EC")));
+    !is_skipped_meta
+}
+
 /// Extract `(service_internal, vec![impl_internal, ...])` pairs from `resources_jar` (or `program_jars` when absent).
 pub fn extract_service_providers(
     resources_jar: Option<&Path>,
@@ -18,7 +40,8 @@ pub fn extract_service_providers(
     let mut services: FxHashMap<String, Vec<String>> = FxHashMap::default();
 
     let mut add_entry = |entry_name: &str, bytes: &[u8]| -> Result<()> {
-        if let Some(svc_dot) = entry_name.strip_prefix(SERVICES_PREFIX)
+        let norm = entry_name.trim_start_matches('/');
+        if let Some(svc_dot) = norm.strip_prefix(SERVICES_PREFIX)
             && !svc_dot.is_empty()
             && !svc_dot.contains('/')
         {
@@ -38,13 +61,14 @@ pub fn extract_service_providers(
     if let Some(rjar) = resources_jar
         && rjar.is_file()
     {
-        visit_archive_non_class_entries(rjar, &mut add_entry)?;
-    }
-    for p in program_jars {
-        if p.is_file() {
-            visit_archive_non_class_entries(p, &mut add_entry)?;
-        } else if p.is_dir() {
-            visit_dir_non_class_entries(p, p, &mut add_entry)?;
+        visit_archive_filtered_entries(rjar, is_service_entry, &mut add_entry)?;
+    } else {
+        for p in program_jars {
+            if p.is_file() {
+                visit_archive_filtered_entries(p, is_service_entry, &mut add_entry)?;
+            } else if p.is_dir() {
+                visit_dir_filtered_entries(p, p, is_service_entry, &mut add_entry)?;
+            }
         }
     }
 
@@ -55,8 +79,10 @@ pub fn extract_service_providers(
 
 /// Emit shrunk & rewritten `base.jar`:
 /// - `META-INF/services/*`: filter out non-surviving implementations, rename through `class_rename_map`, drop empty services.
-/// - `META-INF/*.kotlin_module`: propagate verbatim from `program_jars` (deduplicated first-wins).
-/// - All other resource entries (Zygisk scripts, `META-INF/xposed/*`, versions/properties): copy verbatim.
+/// - `META-INF/*.kotlin_module`: prune and remap from `program_jars` (deduplicated first-wins).
+/// - When `input_resources_jar` is present (AGP's merged & filtered Java resources), copy all other
+///   resources solely from `input_resources_jar` so `packaging.resources.excludes` are respected;
+///   fall back to `program_jars` only when `input_resources_jar` is absent.
 pub fn write_shrunk_resources_jar(
     input_resources_jar: Option<&Path>,
     program_jars: &[PathBuf],
@@ -117,6 +143,7 @@ pub fn write_shrunk_resources_jar_with_adapt(
         false
     };
 
+    let has_input_resources_jar = input_resources_jar.is_some_and(Path::is_file);
     if let Some(src) = input_resources_jar
         && src.is_file()
     {
@@ -138,40 +165,35 @@ pub fn write_shrunk_resources_jar_with_adapt(
         })?;
     }
 
+    let prog_filter: fn(&str) -> bool = if has_input_resources_jar {
+        is_kotlin_module_entry
+    } else {
+        is_program_fallback_resource_entry
+    };
+
     for prog in program_jars {
         let mut handle = |name: &str, bytes: &[u8]| -> Result<()> {
             let norm = name.trim_start_matches('/');
-            if collect_service(norm, bytes, &mut merged_services) {
+            if !has_input_resources_jar && collect_service(norm, bytes, &mut merged_services) {
                 return Ok(());
             }
-            let is_skipped_meta = norm.eq_ignore_ascii_case("META-INF/MANIFEST.MF")
-                || norm.starts_with("META-INF/proguard/")
-                || norm.starts_with("META-INF/com.android.tools/")
-                || norm.starts_with("META-INF/versions/")
-                || (norm.starts_with("META-INF/")
-                    && (norm.ends_with(".SF")
-                        || norm.ends_with(".RSA")
-                        || norm.ends_with(".DSA")
-                        || norm.ends_with(".EC")));
-            if !is_skipped_meta {
-                write_processed_resource_entry(
-                    norm,
-                    bytes,
-                    surviving_classes,
-                    class_rename_map,
-                    adapt_file_names,
-                    adapt_file_contents,
-                    &mut written,
-                    &mut zw,
-                    opts,
-                )?;
-            }
+            write_processed_resource_entry(
+                norm,
+                bytes,
+                surviving_classes,
+                class_rename_map,
+                adapt_file_names,
+                adapt_file_contents,
+                &mut written,
+                &mut zw,
+                opts,
+            )?;
             Ok(())
         };
         if prog.is_file() {
-            visit_archive_non_class_entries(prog, &mut handle)?;
+            visit_archive_filtered_entries(prog, prog_filter, &mut handle)?;
         } else if prog.is_dir() {
-            visit_dir_non_class_entries(prog, prog, &mut handle)?;
+            visit_dir_filtered_entries(prog, prog, prog_filter, &mut handle)?;
         }
     }
 
@@ -749,6 +771,14 @@ fn visit_archive_non_class_entries(
     path: &Path,
     cb: &mut impl FnMut(&str, &[u8]) -> Result<()>,
 ) -> Result<()> {
+    visit_archive_filtered_entries(path, |_| true, cb)
+}
+
+fn visit_archive_filtered_entries(
+    path: &Path,
+    predicate: impl Fn(&str) -> bool,
+    cb: &mut impl FnMut(&str, &[u8]) -> Result<()>,
+) -> Result<()> {
     let file =
         File::open(path).with_context(|| format!("failed to open archive {}", path.display()))?;
     let mut archive = ZipArchive::new(file)
@@ -759,19 +789,21 @@ fn visit_archive_non_class_entries(
             continue;
         }
         let name = entry.name().to_owned();
-        if name.ends_with(".class") {
+        let norm = name.trim_start_matches('/');
+        if norm.ends_with(".class") || !predicate(norm) {
             continue;
         }
         let mut bytes = Vec::with_capacity(entry.size() as usize);
         entry.read_to_end(&mut bytes)?;
-        cb(&name, &bytes)?;
+        cb(norm, &bytes)?;
     }
     Ok(())
 }
 
-fn visit_dir_non_class_entries(
+fn visit_dir_filtered_entries(
     root: &Path,
     dir: &Path,
+    predicate: impl Fn(&str) -> bool + Copy,
     cb: &mut impl FnMut(&str, &[u8]) -> Result<()>,
 ) -> Result<()> {
     for entry in
@@ -780,14 +812,15 @@ fn visit_dir_non_class_entries(
         let entry = entry?;
         let path = entry.path();
         if path.is_dir() {
-            visit_dir_non_class_entries(root, &path, cb)?;
+            visit_dir_filtered_entries(root, &path, predicate, cb)?;
         } else if let Some(rel) = path.strip_prefix(root).ok().and_then(|p| p.to_str()) {
             let rel_slash = rel.replace('\\', "/");
-            if rel_slash.ends_with(".class") {
+            let norm = rel_slash.trim_start_matches('/');
+            if norm.ends_with(".class") || !predicate(norm) {
                 continue;
             }
             let bytes = fs::read(&path)?;
-            cb(&rel_slash, &bytes)?;
+            cb(norm, &bytes)?;
         }
     }
     Ok(())
@@ -888,6 +921,146 @@ mod tests {
             .read_to_string(&mut svc_txt)
             .unwrap();
         assert_eq!(svc_txt.trim(), "a.c");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn input_resources_jar_prevents_program_jar_resources_from_bypassing_excludes() {
+        let dir = std::env::temp_dir().join("r8x-artifacts-res-excludes-test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let res_in = dir.join("in_res.jar");
+        let prog_in = dir.join("prog.jar");
+        let res_out = dir.join("base.jar");
+
+        {
+            let mut zw = ZipWriter::new(File::create(&res_in).unwrap());
+            let opts = SimpleFileOptions::default();
+            zw.start_file("META-INF/services/com.example.KeptSvc", opts).unwrap();
+            zw.write_all(b"com.example.KeptImpl\n").unwrap();
+            zw.start_file("kept.properties", opts).unwrap();
+            zw.write_all(b"ok=1\n").unwrap();
+            zw.finish().unwrap();
+        }
+        {
+            let mut zw = ZipWriter::new(File::create(&prog_in).unwrap());
+            let opts = SimpleFileOptions::default();
+            zw.start_file("frameworks/android/android-35.apk", opts).unwrap();
+            zw.write_all(b"fake-framework").unwrap();
+            zw.start_file("kotlin/kotlin.kotlin_builtins", opts).unwrap();
+            zw.write_all(b"builtins").unwrap();
+            zw.start_file("DebugProbesKt.bin", opts).unwrap();
+            zw.write_all(b"bin").unwrap();
+            zw.start_file("META-INF/LICENSE.txt", opts).unwrap();
+            zw.write_all(b"license").unwrap();
+            zw.start_file("META-INF/maven/org.example/lib/pom.xml", opts).unwrap();
+            zw.write_all(b"<project/>").unwrap();
+            zw.start_file("META-INF/services/com.example.ExcludedSvc", opts).unwrap();
+            zw.write_all(b"com.example.ExcludedImpl\n").unwrap();
+            zw.start_file("META-INF/app.kotlin_module", opts).unwrap();
+            let mut pp = Vec::new();
+            write_pb_bytes(&mut pp, 1, b"com.example");
+            write_pb_bytes(&mut pp, 2, b"LiveKt");
+            let mut kmod = Vec::new();
+            for w in [3u32, 2, 0, 0, 0] {
+                kmod.extend_from_slice(&w.to_be_bytes());
+            }
+            write_pb_bytes(&mut kmod, 1, &pp);
+            zw.write_all(&kmod).unwrap();
+            zw.finish().unwrap();
+        }
+
+        let extracted =
+            extract_service_providers(Some(&res_in), std::slice::from_ref(&prog_in)).unwrap();
+        assert_eq!(extracted.len(), 1, "excluded service must not be read from program_jars: {extracted:?}");
+        assert_eq!(extracted[0].0, "com/example/KeptSvc");
+
+        let mut surviving = FxHashSet::default();
+        surviving.insert("com/example/KeptSvc".to_owned());
+        surviving.insert("com/example/KeptImpl".to_owned());
+        surviving.insert("com/example/ExcludedSvc".to_owned());
+        surviving.insert("com/example/ExcludedImpl".to_owned());
+        surviving.insert("com/example/LiveKt".to_owned());
+
+        write_shrunk_resources_jar(
+            Some(&res_in),
+            std::slice::from_ref(&prog_in),
+            &surviving,
+            &FxHashMap::default(),
+            &res_out,
+        )
+        .unwrap();
+
+        let mut zf = ZipArchive::new(File::open(&res_out).unwrap()).unwrap();
+        let names: Vec<String> = (0..zf.len())
+            .map(|i| zf.by_index(i).unwrap().name().to_owned())
+            .collect();
+        assert!(names.contains(&"kept.properties".to_owned()), "got: {names:?}");
+        assert!(names.contains(&"META-INF/services/com.example.KeptSvc".to_owned()), "got: {names:?}");
+        assert!(names.contains(&"META-INF/app.kotlin_module".to_owned()), "got: {names:?}");
+        assert!(!names.iter().any(|n| n.starts_with("frameworks/")), "got: {names:?}");
+        assert!(!names.iter().any(|n| n.starts_with("kotlin/")), "got: {names:?}");
+        assert!(!names.contains(&"DebugProbesKt.bin".to_owned()), "got: {names:?}");
+        assert!(!names.contains(&"META-INF/LICENSE.txt".to_owned()), "got: {names:?}");
+        assert!(!names.iter().any(|n| n.starts_with("META-INF/maven/")), "got: {names:?}");
+        assert!(
+            !names.contains(&"META-INF/services/com.example.ExcludedSvc".to_owned()),
+            "got: {names:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn falls_back_to_program_jars_when_input_resources_jar_is_absent() {
+        let dir = std::env::temp_dir().join("r8x-artifacts-res-fallback-test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let prog_in = dir.join("prog.jar");
+        let res_out = dir.join("base.jar");
+
+        {
+            let mut zw = ZipWriter::new(File::create(&prog_in).unwrap());
+            let opts = SimpleFileOptions::default();
+            zw.start_file("META-INF/MANIFEST.MF", opts).unwrap();
+            zw.write_all(b"Manifest-Version: 1.0\n").unwrap();
+            zw.start_file("META-INF/services/com.example.FallbackSvc", opts).unwrap();
+            zw.write_all(b"com.example.FallbackImpl\n").unwrap();
+            zw.start_file("assets/config.json", opts).unwrap();
+            zw.write_all(b"{}\n").unwrap();
+            zw.finish().unwrap();
+        }
+
+        let extracted = extract_service_providers(None, std::slice::from_ref(&prog_in)).unwrap();
+        assert_eq!(extracted.len(), 1);
+        assert_eq!(extracted[0].0, "com/example/FallbackSvc");
+
+        let mut surviving = FxHashSet::default();
+        surviving.insert("com/example/FallbackSvc".to_owned());
+        surviving.insert("com/example/FallbackImpl".to_owned());
+
+        write_shrunk_resources_jar(
+            None,
+            std::slice::from_ref(&prog_in),
+            &surviving,
+            &FxHashMap::default(),
+            &res_out,
+        )
+        .unwrap();
+
+        let mut zf = ZipArchive::new(File::open(&res_out).unwrap()).unwrap();
+        let names: Vec<String> = (0..zf.len())
+            .map(|i| zf.by_index(i).unwrap().name().to_owned())
+            .collect();
+        assert!(names.contains(&"assets/config.json".to_owned()), "got: {names:?}");
+        assert!(
+            names.contains(&"META-INF/services/com.example.FallbackSvc".to_owned()),
+            "got: {names:?}"
+        );
+        assert!(!names.contains(&"META-INF/MANIFEST.MF".to_owned()), "got: {names:?}");
 
         let _ = fs::remove_dir_all(&dir);
     }
