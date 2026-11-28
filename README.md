@@ -37,7 +37,7 @@ Apply the plugin to Android application/library modules (or the root project):
 
 ```kotlin
 plugins {
-    id("dev.ujhhgtg.r8x") version "0.1.0"
+    id("dev.ujhhgtg.r8x") version "0.1.1"
 }
 ```
 
