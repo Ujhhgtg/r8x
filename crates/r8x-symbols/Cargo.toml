@@ -1,0 +1,11 @@
+[package]
+name = "r8x-symbols"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Packed UTF-8/MUTF-8 StringPool, dense numeric IDs, and KeepFlags bitmasks"
+
+[dependencies]
+bitflags.workspace = true
+rustc-hash.workspace = true

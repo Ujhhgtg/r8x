@@ -1,0 +1,25 @@
+[package]
+name = "r8x-artifacts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Retrace mapping.txt emitter, META-INF/services rewriter, .kotlin_module propagator, and base.jar writer"
+
+[dependencies]
+anyhow.workspace = true
+crc32fast = "1.5"
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+r8x-ir.workspace = true
+r8x-proguard.workspace = true
+r8x-protocol.workspace = true
+r8x-symbols.workspace = true
+rayon.workspace = true
+roxmltree = "0.21"
+rustc-hash.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+r8x-dex.workspace = true

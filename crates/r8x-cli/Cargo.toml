@@ -1,0 +1,18 @@
+[package]
+name = "r8x-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "CLI entrypoint for the r8x Rust-native Android code shrinker"
+
+[[bin]]
+name = "r8x"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+mimalloc = "0.1"
+r8x-driver.workspace = true
+r8x-protocol.workspace = true
+serde_json.workspace = true

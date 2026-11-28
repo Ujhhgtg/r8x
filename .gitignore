@@ -1,0 +1,9 @@
+/target
+/work
+/gradle-plugin/.gradle
+/gradle-plugin/.kotlin
+/gradle-plugin/build
+/gradle-plugin/bin
+/gradle-plugin/*/build
+__pycache__/
+*.py[cod]

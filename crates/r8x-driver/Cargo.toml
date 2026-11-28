@@ -1,0 +1,19 @@
+[package]
+name = "r8x-driver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Compilation driver, rayon pool orchestration, validation, and structured diagnostics"
+
+[dependencies]
+anyhow.workspace = true
+r8x-artifacts.workspace = true
+r8x-classfile.workspace = true
+r8x-dex.workspace = true
+r8x-ir.workspace = true
+r8x-proguard.workspace = true
+r8x-protocol.workspace = true
+rayon.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true

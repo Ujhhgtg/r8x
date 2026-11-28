@@ -1,0 +1,15 @@
+[package]
+name = "r8x-ir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "SSA IR, Java 8-21 desugaring, tree shaking, Option-A optimizations, and obfuscation"
+
+[dependencies]
+anyhow.workspace = true
+r8x-classfile.workspace = true
+r8x-proguard.workspace = true
+r8x-symbols.workspace = true
+rayon.workspace = true
+rustc-hash.workspace = true

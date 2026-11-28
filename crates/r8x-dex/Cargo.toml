@@ -1,0 +1,16 @@
+[package]
+name = "r8x-dex"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "DEX 039 multidex partitioner, linear-scan register allocator, and canonical table emitter"
+
+[dependencies]
+adler2.workspace = true
+anyhow.workspace = true
+r8x-ir.workspace = true
+r8x-symbols.workspace = true
+rayon.workspace = true
+rustc-hash.workspace = true
+sha1.workspace = true

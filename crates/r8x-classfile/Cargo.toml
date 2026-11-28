@@ -1,0 +1,15 @@
+[package]
+name = "r8x-classfile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Parallel JAR/directory reader, MR-JAR filter, classfile skeleton parser, and Code attribute decoder"
+
+[dependencies]
+anyhow.workspace = true
+memmap2.workspace = true
+r8x-symbols.workspace = true
+rayon.workspace = true
+rustc-hash.workspace = true
+zip.workspace = true

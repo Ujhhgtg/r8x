@@ -1,0 +1,12 @@
+[package]
+name = "r8x-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Typed CompileRequest, diagnostics, and validation schema shared between Gradle and r8x"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
