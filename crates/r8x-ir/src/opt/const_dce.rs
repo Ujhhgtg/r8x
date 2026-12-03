@@ -835,6 +835,10 @@ fn optimize_method(
             changed = true;
             def_counts = count_value_defs(m);
         }
+        if canonicalize_monitor_copies(m, &def_counts) {
+            changed = true;
+            def_counts = count_value_defs(m);
+        }
         let global_facts = compute_global_single_def_facts(m, is_static_method, &def_counts);
         env.clone_from(&global_facts);
         for (vi, f_opt) in env.iter().enumerate() {
@@ -3340,6 +3344,285 @@ fn eliminate_safe_trivial_copies(m: &mut IrMethod, def_counts: &[u32]) -> bool {
     changed
 }
 
+/// For methods containing `MonitorEnter`/`MonitorExit`, collapse trivial `Copy` aliases (such as
+/// try-handler home sync copies and branch merge copies of a lock object) whenever the alias is
+/// never live across any definition of its source. ART's structured lock verifier tracks locks by
+/// physical register number and rejects both `monitor-enter vX` / `monitor-exit vY` mismatches and
+/// writes (`move-object vX, vY`) that overwrite a locked register.
+fn canonicalize_monitor_copies(m: &mut IrMethod, def_counts: &[u32]) -> bool {
+    let n_vals = m.value_types.len();
+    let n_blocks = m.blocks.len();
+    if n_vals == 0 || n_blocks == 0 {
+        return false;
+    }
+
+    let has_monitor = m.blocks.iter().any(|blk| {
+        blk.insns.iter().any(|s| {
+            matches!(
+                s.insn,
+                IrInsn::MonitorEnter { .. } | IrInsn::MonitorExit { .. }
+            )
+        })
+    });
+    if !has_monitor {
+        return false;
+    }
+
+    let mut trivial_src: Vec<Option<Option<ValueId>>> = vec![None; n_vals];
+    for blk in &m.blocks {
+        for stmt in &blk.insns {
+            match &stmt.insn {
+                IrInsn::Copy { dst, src, .. } => {
+                    let di = dst.0 as usize;
+                    if di < n_vals && dst != src {
+                        trivial_src[di] = match trivial_src[di] {
+                            None => Some(Some(*src)),
+                            Some(Some(prev)) if prev == *src => Some(Some(prev)),
+                            _ => Some(None),
+                        };
+                    }
+                }
+                other => {
+                    if let Some(d) = insn_def(other) {
+                        let di = d.0 as usize;
+                        if di < n_vals {
+                            trivial_src[di] = Some(None);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut tracked_src_slot: Vec<usize> = vec![usize::MAX; n_vals];
+    let mut num_tracked_srcs = 0usize;
+    let mut has_candidate = false;
+    for v in 0..n_vals {
+        if let Some(Some(src)) = trivial_src[v] {
+            let si = src.0 as usize;
+            if si < n_vals && si != v {
+                has_candidate = true;
+                if tracked_src_slot[si] == usize::MAX {
+                    tracked_src_slot[si] = num_tracked_srcs;
+                    num_tracked_srcs += 1;
+                }
+            }
+        }
+    }
+    if !has_candidate {
+        return false;
+    }
+
+    let words = n_vals.div_ceil(64);
+    let mut bb_to_idx: FxHashMap<BlockId, usize> = FxHashMap::default();
+    bb_to_idx.reserve(n_blocks);
+    for (i, blk) in m.blocks.iter().enumerate() {
+        bb_to_idx.insert(blk.id, i);
+    }
+
+    let mut live_in = vec![0u64; n_blocks * words];
+    let mut normal_live_out = vec![0u64; n_blocks * words];
+    let mut handler_live_out = vec![0u64; n_blocks * words];
+    let mut cur_live = vec![0u64; words];
+
+    #[inline]
+    fn bit_set(bits: &mut [u64], idx: usize) {
+        bits[idx >> 6] |= 1u64 << (idx & 63);
+    }
+    #[inline]
+    fn bit_clear(bits: &mut [u64], idx: usize) {
+        bits[idx >> 6] &= !(1u64 << (idx & 63));
+    }
+    #[inline]
+    fn bit_get(bits: &[u64], idx: usize) -> bool {
+        (bits[idx >> 6] & (1u64 << (idx & 63))) != 0
+    }
+    #[inline]
+    fn bit_or(dst: &mut [u64], src: &[u64]) {
+        for (d, &s) in dst.iter_mut().zip(src.iter()) {
+            *d |= s;
+        }
+    }
+
+    loop {
+        let mut iter_changed = false;
+        for b_idx in (0..n_blocks).rev() {
+            let blk = &m.blocks[b_idx];
+            let base = b_idx * words;
+            normal_live_out[base..base + words].fill(0);
+            for succ in blk.terminator.successors() {
+                if let Some(&si) = bb_to_idx.get(&succ) {
+                    let sbase = si * words;
+                    for w in 0..words {
+                        normal_live_out[base + w] |= live_in[sbase + w];
+                    }
+                }
+            }
+            handler_live_out[base..base + words].fill(0);
+            for ch in &blk.catch_handlers {
+                if let Some(&hi) = bb_to_idx.get(&ch.target_bb) {
+                    let hbase = hi * words;
+                    for w in 0..words {
+                        handler_live_out[base + w] |= live_in[hbase + w];
+                    }
+                }
+            }
+
+            cur_live.copy_from_slice(&normal_live_out[base..base + words]);
+            if matches!(blk.terminator, Terminator::Throw(..)) {
+                bit_or(&mut cur_live, &handler_live_out[base..base + words]);
+            }
+            visit_term_uses(&blk.terminator, |u| {
+                let ui = u.0 as usize;
+                if ui < n_vals {
+                    bit_set(&mut cur_live, ui);
+                }
+            });
+            for stmt in blk.insns.iter().rev() {
+                if insn_may_throw(&stmt.insn) {
+                    bit_or(&mut cur_live, &handler_live_out[base..base + words]);
+                }
+                if let Some(d) = insn_def(&stmt.insn) {
+                    let di = d.0 as usize;
+                    if di < n_vals {
+                        bit_clear(&mut cur_live, di);
+                    }
+                }
+                visit_insn_uses(&stmt.insn, |u| {
+                    let ui = u.0 as usize;
+                    if ui < n_vals {
+                        bit_set(&mut cur_live, ui);
+                    }
+                });
+            }
+
+            if cur_live.as_slice() != &live_in[base..base + words] {
+                live_in[base..base + words].copy_from_slice(&cur_live);
+                iter_changed = true;
+            }
+        }
+        if !iter_changed {
+            break;
+        }
+    }
+
+    // Collect every value live immediately after (or on throw from) any definition of a tracked
+    // copy source. If `v` is never live at any definition of `src`, then `src` cannot be
+    // redefined between `Copy { dst: v, src }` and any use of `v`.
+    let mut def_live_at_src = vec![0u64; num_tracked_srcs * words];
+    for b_idx in 0..n_blocks {
+        let blk = &m.blocks[b_idx];
+        let base = b_idx * words;
+        cur_live.copy_from_slice(&normal_live_out[base..base + words]);
+        if matches!(blk.terminator, Terminator::Throw(..)) {
+            bit_or(&mut cur_live, &handler_live_out[base..base + words]);
+        }
+        visit_term_uses(&blk.terminator, |u| {
+            let ui = u.0 as usize;
+            if ui < n_vals {
+                bit_set(&mut cur_live, ui);
+            }
+        });
+        for stmt in blk.insns.iter().rev() {
+            if insn_may_throw(&stmt.insn) {
+                bit_or(&mut cur_live, &handler_live_out[base..base + words]);
+            }
+            if let Some(d) = insn_def(&stmt.insn) {
+                let di = d.0 as usize;
+                if di < n_vals {
+                    let slot = tracked_src_slot[di];
+                    if slot != usize::MAX {
+                        let sbase = slot * words;
+                        bit_or(&mut def_live_at_src[sbase..sbase + words], &cur_live);
+                    }
+                    bit_clear(&mut cur_live, di);
+                }
+            }
+            visit_insn_uses(&stmt.insn, |u| {
+                let ui = u.0 as usize;
+                if ui < n_vals {
+                    bit_set(&mut cur_live, ui);
+                }
+            });
+        }
+    }
+
+    let entry_live = &live_in[0..words];
+    let mut replace_with: Vec<Option<ValueId>> = vec![None; n_vals];
+    let mut has_any = false;
+    for v in 0..n_vals {
+        let Some(Some(first_src)) = trivial_src[v] else {
+            continue;
+        };
+        if bit_get(entry_live, v) {
+            continue;
+        }
+        let v_kind = m.value_types[v].reg_kind();
+        let mut cur = first_src;
+        let mut best: Option<ValueId> = None;
+        for _ in 0..16 {
+            let ci = cur.0 as usize;
+            if ci >= n_vals
+                || ci == v
+                || def_counts.get(ci).copied().unwrap_or(0) == 0
+                || m.value_types[ci].reg_kind() != v_kind
+            {
+                break;
+            }
+            let slot = tracked_src_slot[ci];
+            if slot == usize::MAX || bit_get(&def_live_at_src[slot * words..(slot + 1) * words], v)
+            {
+                break;
+            }
+            best = Some(cur);
+            if let Some(Some(next)) = trivial_src[ci]
+                && next != cur
+            {
+                cur = next;
+            } else {
+                break;
+            }
+        }
+        if let Some(rep) = best {
+            replace_with[v] = Some(rep);
+            has_any = true;
+        }
+    }
+
+    if !has_any {
+        return false;
+    }
+
+    let mut changed = false;
+    for blk in &mut m.blocks {
+        for stmt in &mut blk.insns {
+            visit_insn_uses_mut(&mut stmt.insn, |v| {
+                if let Some(Some(rep)) = replace_with.get(v.0 as usize)
+                    && *rep != *v
+                {
+                    *v = *rep;
+                    changed = true;
+                }
+            });
+        }
+        visit_term_uses_mut(&mut blk.terminator, |v| {
+            if let Some(Some(rep)) = replace_with.get(v.0 as usize)
+                && *rep != *v
+            {
+                *v = *rep;
+                changed = true;
+            }
+        });
+        let before = blk.insns.len();
+        blk.insns
+            .retain(|s| !matches!(&s.insn, IrInsn::Copy { dst, src, .. } if dst == src));
+        if blk.insns.len() < before {
+            changed = true;
+        }
+    }
+    changed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5255,6 +5538,311 @@ mod tests {
         assert!(
             defined.contains(&ValueId(1)) && !defined.contains(&ValueId(3)),
             "expected v3 deduped into v1"
+        );
+    }
+
+    #[test]
+    fn canonicalizes_monitor_lock_copy_and_branch_join_aliases() {
+        use crate::ir::CatchHandler;
+        // Mirrors synchronized(this.lock) inside a non-entry block with handler-home copy (v2)
+        // and branch-join copy (v3) before normal monitor-exit, plus catch handler monitor-exit.
+        let mut m = IrMethod {
+            access_flags: 0x0001,
+            name: "syncInBranch".to_owned(),
+            descriptor: "(Z)V".to_owned(),
+            exceptions: Vec::new(),
+            signature: None,
+            annotations: Vec::new(),
+            annotation_default: None,
+            parameter_annotations: Vec::new(),
+            keep_flags: KeepFlags::KEPT_ROOT,
+            mapped_lines: Vec::new(),
+            blocks: vec![
+                BasicBlock {
+                    id: BlockId(0),
+                    insns: vec![
+                        Stmt {
+                            line: None,
+                            insn: IrInsn::Param {
+                                dst: ValueId(0),
+                                slot_offset: 0,
+                                ty: IrType::Ref("Lp/A;".to_owned()),
+                            },
+                        },
+                        Stmt {
+                            line: None,
+                            insn: IrInsn::Param {
+                                dst: ValueId(1),
+                                slot_offset: 1,
+                                ty: IrType::Int,
+                            },
+                        },
+                    ],
+                    terminator: Terminator::IfZero {
+                        cond: CmpCond::Eq,
+                        value: ValueId(1),
+                        is_ref: false,
+                        true_bb: BlockId(5),
+                        false_bb: BlockId(1),
+                        line: None,
+                    },
+                    catch_handlers: Vec::new(),
+                },
+                BasicBlock {
+                    id: BlockId(1),
+                    insns: vec![
+                        Stmt {
+                            line: None,
+                            insn: IrInsn::GetField {
+                                dst: ValueId(2), // v_lock
+                                object: ValueId(0),
+                                owner: "p/A".to_owned(),
+                                name: "lock".to_owned(),
+                                descriptor: "Ljava/lang/Object;".to_owned(),
+                                kind: RegKind::Ref,
+                            },
+                        },
+                        Stmt {
+                            line: None,
+                            insn: IrInsn::Copy {
+                                dst: ValueId(3), // v_home = Copy(v_lock)
+                                src: ValueId(2),
+                                kind: RegKind::Ref,
+                            },
+                        },
+                        Stmt {
+                            line: None,
+                            insn: IrInsn::MonitorEnter { object: ValueId(2) },
+                        },
+                    ],
+                    terminator: Terminator::IfZero {
+                        cond: CmpCond::Ne,
+                        value: ValueId(1),
+                        is_ref: false,
+                        true_bb: BlockId(2),
+                        false_bb: BlockId(3),
+                        line: None,
+                    },
+                    catch_handlers: Vec::new(),
+                },
+                BasicBlock {
+                    id: BlockId(2),
+                    insns: vec![Stmt {
+                        line: None,
+                        insn: IrInsn::Copy {
+                            dst: ValueId(4), // v_join = Copy(v_home)
+                            src: ValueId(3),
+                            kind: RegKind::Ref,
+                        },
+                    }],
+                    terminator: Terminator::Goto(BlockId(4)),
+                    catch_handlers: vec![CatchHandler {
+                        catch_type: None,
+                        target_bb: BlockId(6),
+                    }],
+                },
+                BasicBlock {
+                    id: BlockId(3),
+                    insns: vec![Stmt {
+                        line: None,
+                        insn: IrInsn::Copy {
+                            dst: ValueId(4), // v_join = Copy(v_home)
+                            src: ValueId(3),
+                            kind: RegKind::Ref,
+                        },
+                    }],
+                    terminator: Terminator::Goto(BlockId(4)),
+                    catch_handlers: vec![CatchHandler {
+                        catch_type: None,
+                        target_bb: BlockId(6),
+                    }],
+                },
+                BasicBlock {
+                    id: BlockId(4),
+                    insns: vec![Stmt {
+                        line: None,
+                        insn: IrInsn::MonitorExit { object: ValueId(4) },
+                    }],
+                    terminator: Terminator::Return(None, None),
+                    catch_handlers: Vec::new(),
+                },
+                BasicBlock {
+                    id: BlockId(5),
+                    insns: Vec::new(),
+                    terminator: Terminator::Return(None, None),
+                    catch_handlers: Vec::new(),
+                },
+                BasicBlock {
+                    id: BlockId(6),
+                    insns: vec![
+                        Stmt {
+                            line: None,
+                            insn: IrInsn::MoveException {
+                                dst: ValueId(5),
+                                ty: IrType::Ref("Ljava/lang/Throwable;".to_owned()),
+                            },
+                        },
+                        Stmt {
+                            line: None,
+                            insn: IrInsn::MonitorExit { object: ValueId(3) },
+                        },
+                    ],
+                    terminator: Terminator::Throw(ValueId(5), None),
+                    catch_handlers: Vec::new(),
+                },
+            ],
+            value_types: vec![
+                IrType::Ref("Lp/A;".to_owned()),
+                IrType::Int,
+                IrType::Ref("Ljava/lang/Object;".to_owned()),
+                IrType::Ref("Ljava/lang/Object;".to_owned()),
+                IrType::Ref("Ljava/lang/Object;".to_owned()),
+                IrType::Ref("Ljava/lang/Throwable;".to_owned()),
+            ],
+            ins_size: 2,
+        };
+
+        let def_counts = count_value_defs(&m);
+        assert!(canonicalize_monitor_copies(&mut m, &def_counts));
+        let mut monitor_objs: Vec<ValueId> = Vec::new();
+        for blk in &m.blocks {
+            for stmt in &blk.insns {
+                match stmt.insn {
+                    IrInsn::MonitorEnter { object } | IrInsn::MonitorExit { object } => {
+                        monitor_objs.push(object);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(monitor_objs, vec![ValueId(2), ValueId(2), ValueId(2)]);
+    }
+
+    #[test]
+    fn preserves_loop_carried_copy_in_monitor_method() {
+        // v3 carries previous iteration's v2 across `v2 = next()` inside a loop that also
+        // contains a monitor: v3 IS live at `def(v2)` so `canonicalize_monitor_copies` must NOT
+        // replace v3 with v2.
+        let mut m = IrMethod {
+            access_flags: ACC_STATIC,
+            name: "loopCarriedWithMonitor".to_owned(),
+            descriptor: "(Ljava/lang/Object;)I".to_owned(),
+            exceptions: Vec::new(),
+            signature: None,
+            annotations: Vec::new(),
+            annotation_default: None,
+            parameter_annotations: Vec::new(),
+            keep_flags: KeepFlags::KEPT_ROOT,
+            mapped_lines: Vec::new(),
+            blocks: vec![
+                BasicBlock {
+                    id: BlockId(0),
+                    insns: vec![
+                        Stmt {
+                            line: None,
+                            insn: IrInsn::Param {
+                                dst: ValueId(0),
+                                slot_offset: 0,
+                                ty: IrType::Ref("Ljava/lang/Object;".to_owned()),
+                            },
+                        },
+                        Stmt {
+                            line: None,
+                            insn: IrInsn::ConstInt {
+                                dst: ValueId(1),
+                                value: 1,
+                            },
+                        },
+                        Stmt {
+                            line: None,
+                            insn: IrInsn::ConstInt {
+                                dst: ValueId(2),
+                                value: 0,
+                            },
+                        },
+                        Stmt {
+                            line: None,
+                            insn: IrInsn::Copy {
+                                dst: ValueId(3),
+                                src: ValueId(2),
+                                kind: RegKind::Prim32,
+                            },
+                        },
+                    ],
+                    terminator: Terminator::Goto(BlockId(1)),
+                    catch_handlers: Vec::new(),
+                },
+                BasicBlock {
+                    id: BlockId(1),
+                    insns: vec![
+                        Stmt {
+                            line: None,
+                            insn: IrInsn::MonitorEnter { object: ValueId(0) },
+                        },
+                        Stmt {
+                            line: None,
+                            insn: IrInsn::Binary {
+                                dst: ValueId(2), // redefines v2 while v3 is live!
+                                op: BinOp::Add,
+                                kind: PrimKind::Int,
+                                lhs: ValueId(2),
+                                rhs: ValueId(1),
+                            },
+                        },
+                        Stmt {
+                            line: None,
+                            insn: IrInsn::Binary {
+                                dst: ValueId(4), // reads previous v3 AFTER v2 was redefined!
+                                op: BinOp::Add,
+                                kind: PrimKind::Int,
+                                lhs: ValueId(3),
+                                rhs: ValueId(2),
+                            },
+                        },
+                        Stmt {
+                            line: None,
+                            insn: IrInsn::Copy {
+                                dst: ValueId(3),
+                                src: ValueId(2),
+                                kind: RegKind::Prim32,
+                            },
+                        },
+                        Stmt {
+                            line: None,
+                            insn: IrInsn::MonitorExit { object: ValueId(0) },
+                        },
+                    ],
+                    terminator: Terminator::IfZero {
+                        cond: CmpCond::Ne,
+                        value: ValueId(4),
+                        is_ref: false,
+                        true_bb: BlockId(1),
+                        false_bb: BlockId(2),
+                        line: None,
+                    },
+                    catch_handlers: Vec::new(),
+                },
+                BasicBlock {
+                    id: BlockId(2),
+                    insns: Vec::new(),
+                    terminator: Terminator::Return(Some(ValueId(4)), None),
+                    catch_handlers: Vec::new(),
+                },
+            ],
+            value_types: vec![
+                IrType::Ref("Ljava/lang/Object;".to_owned()),
+                IrType::Int,
+                IrType::Int,
+                IrType::Int,
+                IrType::Int,
+            ],
+            ins_size: 1,
+        };
+
+        let def_counts = count_value_defs(&m);
+        assert!(
+            !canonicalize_monitor_copies(&mut m, &def_counts),
+            "v3 is live across def(v2) so it must not be replaced by v2"
         );
     }
 }

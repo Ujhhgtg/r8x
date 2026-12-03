@@ -15,7 +15,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeMap;
 
 const MAX_GROUP_SIZE: usize = 64;
-const MAX_GROUP_SAM_INSNS: usize = 2000;
+const MAX_GROUP_SAM_INSNS: usize = 600;
+const MAX_GROUP_SAM_CATCHES: usize = 6;
 
 #[derive(Clone, Hash, PartialEq, Eq)]
 struct DedupKey {
@@ -760,17 +761,29 @@ fn merge_same_sam_stateless_lambdas(program: &mut IrProgram) {
         let mut chunks: Vec<Vec<usize>> = Vec::new();
         let mut cur_chunk = Vec::new();
         let mut cur_insns = 0usize;
+        let mut cur_catches = 0usize;
         for &ci in indices {
-            let cost = find_sam_method(&program.classes[ci])
-                .map_or(0, |(_, sam)| sam.blocks.iter().map(|b| b.insns.len()).sum());
+            let (cost, catch_cost) = find_sam_method(&program.classes[ci]).map_or((0, 0), |(_, sam)| {
+                (
+                    sam.blocks.iter().map(|b| b.insns.len()).sum(),
+                    sam.blocks.iter().map(|b| b.catch_handlers.len()).sum(),
+                )
+            });
+            if cost > MAX_GROUP_SAM_INSNS || catch_cost > MAX_GROUP_SAM_CATCHES {
+                continue;
+            }
             if !cur_chunk.is_empty()
-                && (cur_chunk.len() >= MAX_GROUP_SIZE || cur_insns + cost > MAX_GROUP_SAM_INSNS)
+                && (cur_chunk.len() >= MAX_GROUP_SIZE
+                    || cur_insns + cost > MAX_GROUP_SAM_INSNS
+                    || cur_catches + catch_cost > MAX_GROUP_SAM_CATCHES)
             {
                 chunks.push(std::mem::take(&mut cur_chunk));
                 cur_insns = 0;
+                cur_catches = 0;
             }
             cur_chunk.push(ci);
             cur_insns += cost;
+            cur_catches += catch_cost;
         }
         if !cur_chunk.is_empty() {
             chunks.push(cur_chunk);
@@ -1494,6 +1507,7 @@ struct StatefulLambdaCandidate {
     sam_desc: String,
     sam_idx: usize,
     sam_insn_count: usize,
+    sam_catch_count: usize,
     /// `(type_occ_idx, orig_field_name, orig_field_desc, orig_cap_param_idx, orig_desc, erased_desc)` sorted deterministically.
     field_plan: Vec<(usize, String, String, usize, String, String)>,
     field_counts: BTreeMap<String, usize>,
@@ -1660,6 +1674,7 @@ fn merge_stateful_lambdas(program: &mut IrProgram) {
         }
 
         let sam_insn_count: usize = sam.blocks.iter().map(|b| b.insns.len()).sum();
+        let sam_catch_count: usize = sam.blocks.iter().map(|b| b.catch_handlers.len()).sum();
         candidates.push(StatefulLambdaCandidate {
             cls_idx: ci,
             pkg,
@@ -1668,6 +1683,7 @@ fn merge_stateful_lambdas(program: &mut IrProgram) {
             sam_desc: sam.descriptor.clone(),
             sam_idx,
             sam_insn_count,
+            sam_catch_count,
             field_plan,
             field_counts,
             ctor_perm,
@@ -1714,6 +1730,7 @@ fn merge_stateful_lambdas(program: &mut IrProgram) {
     struct OpenStatefulChunk<'a> {
         items: Vec<usize>,
         insns: usize,
+        catches: usize,
         min_fields: usize,
         pool: BTreeMap<&'a str, usize>,
         pool_total: usize,
@@ -1742,13 +1759,17 @@ fn merge_stateful_lambdas(program: &mut IrProgram) {
         for cand_idx in indices {
             let cand = &candidates[cand_idx];
             let cost = cand.sam_insn_count;
-            if cost > MAX_GROUP_SAM_INSNS {
+            let catch_cost = cand.sam_catch_count;
+            if cost > MAX_GROUP_SAM_INSNS || catch_cost > MAX_GROUP_SAM_CATCHES {
                 continue;
             }
             let c_len = cand.erased_fields.len();
             let mut placed = false;
             for ch in &mut open_chunks {
-                if ch.items.len() >= MAX_GROUP_SIZE || ch.insns + cost > MAX_GROUP_SAM_INSNS {
+                if ch.items.len() >= MAX_GROUP_SIZE
+                    || ch.insns + cost > MAX_GROUP_SAM_INSNS
+                    || ch.catches + catch_cost > MAX_GROUP_SAM_CATCHES
+                {
                     continue;
                 }
                 let mut next_total = ch.pool_total;
@@ -1764,6 +1785,7 @@ fn merge_stateful_lambdas(program: &mut IrProgram) {
                 }
                 ch.items.push(cand_idx);
                 ch.insns += cost;
+                ch.catches += catch_cost;
                 ch.min_fields = next_min;
                 ch.pool_total = next_total;
                 for (desc, &cnt) in &cand.field_counts {
@@ -1783,6 +1805,7 @@ fn merge_stateful_lambdas(program: &mut IrProgram) {
                 open_chunks.push(OpenStatefulChunk {
                     items: vec![cand_idx],
                     insns: cost,
+                    catches: catch_cost,
                     min_fields: c_len,
                     pool,
                     pool_total: c_len,

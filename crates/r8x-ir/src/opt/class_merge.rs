@@ -22,7 +22,8 @@ const MAX_VERTICAL_ROUNDS: usize = 2;
 const MAX_STATIC_GROUP_CLASSES: usize = 128;
 const MAX_STATIC_GROUP_METHODS: usize = 1024;
 const MAX_HORIZ_GROUP_CLASSES: usize = 32;
-const MAX_HORIZ_GROUP_METHOD_INSNS: usize = 2000;
+const MAX_HORIZ_GROUP_METHOD_INSNS: usize = 600;
+const MAX_HORIZ_GROUP_METHOD_CATCHES: usize = 6;
 
 #[inline]
 fn erased_desc(desc: &str) -> &str {
@@ -3203,6 +3204,7 @@ struct HorizLeafCandidate {
     virtual_idxs: Vec<usize>,
     priv_helper_idxs: Vec<usize>,
     max_method_insns: usize,
+    max_method_catches: usize,
 }
 
 struct HorizGroupRedirect {
@@ -3453,6 +3455,7 @@ fn merge_leaf_sibling_instance_classes(program: &mut IrProgram, ext: &ExternalHi
         let mut priv_helper_idxs: Vec<usize> = Vec::new();
         let mut bad_methods = false;
         let mut max_method_insns = 0usize;
+        let mut max_method_catches = 0usize;
 
         for (mi, m) in cls.methods.iter().enumerate() {
             if mi == ctor.ctor_idx {
@@ -3464,6 +3467,8 @@ fn merge_leaf_sibling_instance_classes(program: &mut IrProgram, ext: &ExternalHi
             }
             let icount: usize = m.blocks.iter().map(|b| b.insns.len()).sum();
             max_method_insns = max_method_insns.max(icount);
+            let ccount: usize = m.blocks.iter().map(|b| b.catch_handlers.len()).sum();
+            max_method_catches = max_method_catches.max(ccount);
             if (m.access_flags & ACC_PRIVATE) != 0 {
                 priv_helper_idxs.push(mi);
             } else {
@@ -3554,6 +3559,7 @@ fn merge_leaf_sibling_instance_classes(program: &mut IrProgram, ext: &ExternalHi
             virtual_idxs,
             priv_helper_idxs,
             max_method_insns,
+            max_method_catches,
         });
     }
 
@@ -3595,6 +3601,7 @@ fn merge_leaf_sibling_instance_classes(program: &mut IrProgram, ext: &ExternalHi
     struct OpenHorizChunk<'a> {
         items: Vec<usize>,
         insns: usize,
+        catches: usize,
         min_fields: usize,
         pool: BTreeMap<&'a str, usize>,
         pool_total: usize,
@@ -3626,7 +3633,8 @@ fn merge_leaf_sibling_instance_classes(program: &mut IrProgram, ext: &ExternalHi
         for c_pos in indices {
             let cand = &candidates[c_pos];
             let cost = cand.max_method_insns;
-            if cost > MAX_HORIZ_GROUP_METHOD_INSNS {
+            let catch_cost = cand.max_method_catches;
+            if cost > MAX_HORIZ_GROUP_METHOD_INSNS || catch_cost > MAX_HORIZ_GROUP_METHOD_CATCHES {
                 continue;
             }
             let c_fields_len = cand.erased_fields.len();
@@ -3640,6 +3648,7 @@ fn merge_leaf_sibling_instance_classes(program: &mut IrProgram, ext: &ExternalHi
             for ch in &mut open_chunks {
                 if ch.items.len() >= MAX_HORIZ_GROUP_CLASSES
                     || ch.insns + cost > MAX_HORIZ_GROUP_METHOD_INSNS
+                    || ch.catches + catch_cost > MAX_HORIZ_GROUP_METHOD_CATCHES
                 {
                     continue;
                 }
@@ -3661,6 +3670,7 @@ fn merge_leaf_sibling_instance_classes(program: &mut IrProgram, ext: &ExternalHi
                 }
                 ch.items.push(c_pos);
                 ch.insns += cost;
+                ch.catches += catch_cost;
                 ch.min_fields = next_min;
                 ch.pool_total = next_total;
                 for (desc, &cnt) in &cand.field_counts {
@@ -3683,6 +3693,7 @@ fn merge_leaf_sibling_instance_classes(program: &mut IrProgram, ext: &ExternalHi
                 open_chunks.push(OpenHorizChunk {
                     items: vec![c_pos],
                     insns: cost,
+                    catches: catch_cost,
                     min_fields: c_fields_len,
                     pool,
                     pool_total: c_fields_len,
