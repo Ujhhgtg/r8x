@@ -226,7 +226,7 @@ dependencies = [
 
 [[package]]
 name = "r8x-artifacts"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "crc32fast",
@@ -246,7 +246,7 @@ dependencies = [
 
 [[package]]
 name = "r8x-classfile"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "memmap2",
@@ -258,7 +258,7 @@ dependencies = [
 
 [[package]]
 name = "r8x-cli"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "mimalloc",
@@ -269,7 +269,7 @@ dependencies = [
 
 [[package]]
 name = "r8x-dex"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "adler2",
  "anyhow",
@@ -282,7 +282,7 @@ dependencies = [
 
 [[package]]
 name = "r8x-driver"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "r8x-artifacts",
@@ -298,7 +298,7 @@ dependencies = [
 
 [[package]]
 name = "r8x-ir"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "r8x-classfile",
@@ -310,7 +310,7 @@ dependencies = [
 
 [[package]]
 name = "r8x-proguard"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "r8x-protocol",
@@ -318,7 +318,7 @@ dependencies = [
 
 [[package]]
 name = "r8x-protocol"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "serde",
@@ -327,7 +327,7 @@ dependencies = [
 
 [[package]]
 name = "r8x-symbols"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bitflags",
  "rustc-hash",

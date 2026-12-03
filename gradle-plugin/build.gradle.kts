@@ -58,7 +58,7 @@ gradlePlugin {
 
 allprojects {
     group = providers.gradleProperty("GROUP").orElse("dev.ujhhgtg.r8x").get()
-    version = providers.gradleProperty("VERSION_NAME").orElse("0.1.1").get()
+    version = providers.gradleProperty("VERSION_NAME").orElse("0.1.2").get()
 
     plugins.withId("maven-publish") {
         extensions.configure<PublishingExtension> {
